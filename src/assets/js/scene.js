@@ -1,9 +1,12 @@
 // Three.js scene: a house, a garden, a terrace and a parametric pergola rebuilt from the configuration.
 // Units are metres. x runs along the width, z from the house wall (back, negative) to the garden (front, positive).
-// Textures are drawn in code (textures.js); the sky, clouds and their reflections come from a small shader.
+// Grass, deck, plaster, roof tiles, wood, the skies, the garden furniture and the potted plants are real photo
+// scans from Poly Haven (CC0). Powder coating, screen fabric, leaves and contact shadows are drawn in textures.js.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
@@ -30,11 +33,20 @@ const DIRECTIONS = {
   top: [0, 1, 0.07],
 };
 
-// Sky, clouds, sunlight and moonlight for day and evening.
-const SKY = {
-  day: { zenith: '#4a82c4', horizon: '#dae5ec', ground: '#7d8070', sun: '#fff1d6', light: '#fff2df', intensity: 3, ambient: 0.9, clouds: '#f7f9fb', cloudiness: 1 },
-  night: { zenith: '#0b1428', horizon: '#2a3756', ground: '#0c1016', sun: '#000000', light: '#a8bcff', intensity: 0.35, ambient: 1, clouds: '#1d2539', cloudiness: 0.6 },
+// Photographed skies: an HDR panorama lights the scene and a sharper photo of it is the background.
+// `sun` is where the sun is in the panorama: across the image (u, 0–1) and its height above the horizon in degrees.
+const SKIES = {
+  day: { file: 'day', sun: { u: 0.602, elevation: 48 }, light: '#fff3e0', intensity: 3.2, environment: 1, background: 1, fog: '#c9d4de' },
+  // Evening is the dusk panorama dimmed to the blue hour after sunset, when the LED strips and the room light matter.
+  night: { file: 'evening', sun: { u: 0.595, elevation: 6 }, light: '#ff9a5c', intensity: 0.12, environment: 0.16, background: 0.32, fog: '#2a2d3c' },
 };
+// Both panoramas are turned so that the sun shines on the terrace from the front left.
+const SUN_AZIMUTH = Math.atan2(7, -6);
+
+// Size of one texture tile in metres, as given by Poly Haven for each scan.
+const SURFACES = { grass: 2, deck: 1.8, plaster: 1, roof: 3, wood: 0.6, concrete: 2.5, bark: 1, floor: 1.2 };
+// Poly Haven models: outdoor_table_chair_set_01 and potted_plant_02.
+const MODELS = { meble: 'outdoor_table_chair_set_01', roslina: 'potted_plant_02' };
 
 // Polycarbonate and glass roofs slope 8° towards the garden; lamellas are flat.
 function roofRise({ roof, depth }) {
@@ -128,79 +140,32 @@ function curtainGeometry(width, height) {
   return geometry;
 }
 
-function skyMaterial() {
-  return new THREE.ShaderMaterial({
-    side: THREE.BackSide,
-    depthWrite: false,
-    uniforms: {
-      zenith: { value: new THREE.Color() },
-      horizon: { value: new THREE.Color() },
-      ground: { value: new THREE.Color() },
-      sunColor: { value: new THREE.Color() },
-      sunDirection: { value: new THREE.Vector3(0, 1, 0) },
-      cloudColor: { value: new THREE.Color() },
-      cloudiness: { value: 1 },
-    },
-    vertexShader: /* glsl */ `
-      varying vec3 vDirection;
-      void main() {
-        vDirection = normalize(position);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }`,
-    fragmentShader: /* glsl */ `
-      uniform vec3 zenith;
-      uniform vec3 horizon;
-      uniform vec3 ground;
-      uniform vec3 sunColor;
-      uniform vec3 sunDirection;
-      uniform vec3 cloudColor;
-      uniform float cloudiness;
-      varying vec3 vDirection;
-
-      float hash(vec2 p) {
-        p = fract(p * vec2(123.34, 456.21));
-        p += dot(p, p + 45.32);
-        return fract(p.x * p.y);
-      }
-
-      float noise(vec2 p) {
-        vec2 i = floor(p);
-        vec2 f = fract(p);
-        vec2 u = f * f * (3.0 - 2.0 * f);
-        return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
-      }
-
-      float fbm(vec2 p) {
-        float value = 0.0;
-        float amplitude = 0.5;
-        for (int octave = 0; octave < 5; octave++) {
-          value += amplitude * noise(p);
-          p = p * 2.03 + vec2(17.3, 9.1);
-          amplitude *= 0.5;
-        }
-        return value;
-      }
-
-      void main() {
-        vec3 direction = normalize(vDirection);
-        vec3 sky = mix(horizon, zenith, pow(clamp(direction.y, 0.0, 1.0), 0.55));
-        vec3 below = mix(horizon, ground, smoothstep(0.0, 0.2, -direction.y));
-        vec3 color = direction.y >= 0.0 ? sky : below;
-        if (direction.y > 0.0) {
-          // Clouds projected on a flat layer above, thinning out towards the horizon.
-          vec2 layer = direction.xz / (direction.y + 0.1) * 1.4;
-          float density = smoothstep(0.5, 0.78, fbm(layer + vec2(3.0, 1.0)));
-          float shade = fbm(layer * 1.7 - sunDirection.xz);
-          float fade = smoothstep(0.03, 0.3, direction.y);
-          color = mix(color, cloudColor * (0.72 + 0.4 * shade), density * fade * cloudiness);
-        }
-        float sun = max(dot(direction, sunDirection), 0.0);
-        color += sunColor * (pow(sun, 900.0) * 30.0 + pow(sun, 24.0) * 0.35);
-        gl_FragColor = vec4(color, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }`,
+// A tuft of lawn grass: two crossed cards, 30 × 9 cm, standing on the ground. Their normals point up,
+// so the tufts take the same light as the lawn under them instead of dark backsides.
+function tuftGeometry() {
+  const cards = [0, Math.PI / 2].map((angle) => {
+    const card = new THREE.PlaneGeometry(0.3, 0.09, 1, 1);
+    card.translate(0, 0.045, 0);
+    card.rotateY(angle);
+    return card;
   });
+  const geometry = new THREE.BufferGeometry();
+  for (const name of ['position', 'uv']) {
+    const parts = cards.map((card) => card.attributes[name].array);
+    const merged = new Float32Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+      merged.set(part, offset);
+      offset += part.length;
+    }
+    geometry.setAttribute(name, new THREE.BufferAttribute(merged, name === 'uv' ? 2 : 3));
+  }
+  const count = geometry.attributes.position.count;
+  geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(count * 3).map((_, index) => (index % 3 === 1 ? 1 : 0)), 3));
+  // Each card is drawn from both sides with its own triangles: a double-sided material would flip the normal
+  // on the back and turn half the tufts dark.
+  geometry.setIndex([0, 2, 1, 2, 3, 1, 4, 6, 5, 6, 7, 5, 0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7]);
+  return geometry;
 }
 
 export async function createViewer(canvas) {
@@ -235,64 +200,83 @@ export async function createViewer(canvas) {
   };
   controls.addEventListener('change', invalidate);
 
-  // Sky dome, and the same sky baked into environment maps for reflections and soft daylight.
-  const sky = skyMaterial();
-  const dome = new THREE.Mesh(new THREE.SphereGeometry(70, 48, 24), sky);
-  dome.renderOrder = -1;
-  scene.add(dome);
   const sun = new THREE.DirectionalLight('#ffffff', 1);
-  sun.position.set(-6, 10, 7);
   sun.castShadow = true;
-  sun.shadow.mapSize.set(2048, 2048);
-  sun.shadow.radius = 3;
-  sun.shadow.bias = -0.0003;
+  // Sharper shadows on computers; phones keep a smaller shadow map.
+  const sharp = renderer.capabilities.maxTextureSize >= 4096 && !window.matchMedia('(pointer: coarse)').matches;
+  sun.shadow.mapSize.set(sharp ? 4096 : 2048, sharp ? 4096 : 2048);
+  sun.shadow.radius = 4;
+  sun.shadow.bias = -0.0002;
   sun.shadow.normalBias = 0.02;
-  Object.assign(sun.shadow.camera, { near: 1, far: 45 });
-  scene.add(sun);
-  scene.fog = new THREE.Fog('#ffffff', 22, 55);
+  Object.assign(sun.shadow.camera, { near: 1, far: 70 });
+  scene.add(sun, sun.target);
+  scene.fog = new THREE.Fog('#ffffff', 30, 170);
 
-  function setSky(mode) {
-    sky.uniforms.zenith.value.set(mode.zenith);
-    sky.uniforms.horizon.value.set(mode.horizon);
-    sky.uniforms.ground.value.set(mode.ground);
-    sky.uniforms.sunColor.value.set(mode.sun);
-    sky.uniforms.sunDirection.value.copy(sun.position).normalize();
-    sky.uniforms.cloudColor.value.set(mode.clouds);
-    sky.uniforms.cloudiness.value = mode.cloudiness;
-    scene.fog.color.set(mode.horizon);
-    scene.environmentIntensity = mode.ambient;
-    sun.color.set(mode.light);
-    sun.intensity = mode.intensity;
-  }
-
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const skyOnly = new THREE.Scene();
-  skyOnly.add(new THREE.Mesh(dome.geometry, sky));
-  const environments = {};
-  for (const name of ['night', 'day']) {
-    setSky(SKY[name]);
-    environments[name] = pmrem.fromScene(skyOnly, 0.03, 0.1, 100).texture;
-  }
-  pmrem.dispose();
-  scene.environment = environments.day;
-
-  const starPositions = [];
-  const nextStar = seeded(3);
-  for (let index = 0; index < 500; index += 1) {
-    const angle = nextStar() * Math.PI * 2;
-    const y = 0.06 + nextStar() * 0.94;
-    const ring = Math.sqrt(1 - y * y);
-    starPositions.push(Math.cos(angle) * ring * 65, y * 65, Math.sin(angle) * ring * 65);
-  }
-  const starGeometry = new THREE.BufferGeometry();
-  starGeometry.setAttribute('position', new THREE.Float32BufferAttribute(starPositions, 3));
-  const stars = new THREE.Points(starGeometry, new THREE.PointsMaterial({ color: '#ffffff', size: 1.5, sizeAttenuation: false, fog: false, transparent: true, opacity: 0.8, depthWrite: false }));
-  stars.visible = false;
-  scene.add(stars);
-
+  const asset = (path) => new URL(`../${path}`, import.meta.url).href;
+  const textureLoader = new THREE.TextureLoader();
+  const hdrLoader = new HDRLoader().setDataType(THREE.FloatType);
+  const gltfLoader = new GLTFLoader();
   const anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+
+  // Skies: lighting from the HDR panorama, background from the photo. The sun disc is clipped out of the
+  // lighting panorama, because the directional light brings the sunlight (with shadows) instead.
+  // The day sky is loaded before the first picture; the evening sky follows in the background.
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const skies = {};
+  async function loadSky(name) {
+    const mode = SKIES[name];
+    const [hdr, photo] = await Promise.all([
+      hdrLoader.loadAsync(asset(`sky/${mode.file}.hdr`)),
+      textureLoader.loadAsync(asset(`sky/${mode.file}.webp`)),
+    ]);
+    const data = hdr.image.data;
+    for (let index = 0; index < data.length; index += 4) {
+      const peak = Math.max(data[index], data[index + 1], data[index + 2]);
+      if (peak > 6) {
+        for (let channel = 0; channel < 3; channel += 1) data[index + channel] *= 6 / peak;
+      }
+    }
+    hdr.mapping = THREE.EquirectangularReflectionMapping;
+    hdr.needsUpdate = true;
+    photo.mapping = THREE.EquirectangularReflectionMapping;
+    photo.colorSpace = THREE.SRGBColorSpace;
+    skies[name] = { environment: pmrem.fromEquirectangular(hdr).texture, background: photo };
+    hdr.dispose();
+  }
+  await loadSky('day');
+
+  // Photo-scanned surfaces with colour, surface relief and roughness, tiled at their real size.
+  async function surface(name) {
+    const textures = await Promise.all(['diff', 'nor', 'rough'].map((file) => textureLoader.loadAsync(asset(`textures/${name}/${file}.webp`))));
+    for (const texture of textures) {
+      texture.wrapS = THREE.RepeatWrapping;
+      texture.wrapT = THREE.RepeatWrapping;
+      texture.anisotropy = anisotropy;
+      texture.repeat.set(1 / SURFACES[name], 1 / SURFACES[name]);
+    }
+    textures[0].colorSpace = THREE.SRGBColorSpace;
+    return { map: textures[0], normalMap: textures[1], roughnessMap: textures[2] };
+  }
+  const real = Object.fromEntries(await Promise.all(Object.keys(SURFACES).map(async (name) => [name, await surface(name)])));
+  // The wood grain runs along the scan's height; turned a quarter, it follows the length of beams and posts.
+  for (const texture of Object.values(real.wood)) texture.rotation = Math.PI / 2;
+  // Bark wraps once around a trunk and repeats three times up it.
+  for (const texture of Object.values(real.bark)) texture.repeat.set(1, 3);
+
+  // Garden furniture and potted plants (Poly Haven models). Copies share their geometry with these originals.
+  const models = Object.fromEntries(await Promise.all(Object.entries(MODELS).map(async ([folder, id]) => {
+    const gltf = await gltfLoader.loadAsync(asset(`models/${folder}/${id}.gltf`));
+    gltf.scene.traverse((object) => {
+      if (!object.isMesh) return;
+      object.castShadow = true;
+      object.receiveShadow = true;
+      if (object.material.map) object.material.map.anisotropy = anisotropy;
+    });
+    return [folder, gltf.scene];
+  })));
+
   const maps = { shadow: draw.contactShadows() };
-  for (const name of ['deck', 'plaster', 'grass', 'wood', 'powder', 'fabric', 'rug', 'roof', 'leaves']) {
+  for (const name of ['powder', 'fabric', 'leaves', 'tuft']) {
     await pause();
     maps[name] = draw[name](anisotropy);
   }
@@ -308,11 +292,14 @@ export async function createViewer(canvas) {
     glass: new THREE.MeshPhysicalMaterial({ color: '#f1f7f8', transmission: 1, roughness: 0.03, thickness: 0.012, ior: 1.5 }),
     fabric: new THREE.MeshStandardMaterial({ color: '#77736b', map: maps.fabric.map, normalMap: maps.fabric.normal, roughness: 0.92, transparent: true, opacity: 0.9, side: THREE.DoubleSide }),
     led: new THREE.MeshStandardMaterial({ color: '#fff3d6', emissive: '#ffc777', emissiveIntensity: 0.6 }),
-    lawn: new THREE.MeshStandardMaterial({ map: maps.grass.map, normalMap: maps.grass.normal, roughness: 0.95, vertexColors: true }),
-    deck: new THREE.MeshStandardMaterial({ map: maps.deck.map, normalMap: maps.deck.normal, roughnessMap: maps.deck.roughness }),
-    wall: new THREE.MeshStandardMaterial({ map: maps.plaster.map, normalMap: maps.plaster.normal, roughness: 0.95 }),
-    plinth: new THREE.MeshStandardMaterial({ color: '#77736c', normalMap: maps.plaster.normal, normalScale: new THREE.Vector2(1.6, 1.6), roughness: 0.9 }),
-    roof: new THREE.MeshStandardMaterial({ map: maps.roof.map, normalMap: maps.roof.normal, roughness: 0.5, metalness: 0.3 }),
+    lawn: new THREE.MeshStandardMaterial({ ...real.grass, roughness: 1, vertexColors: true }),
+    // Lawn tufts: alpha to coverage gives the blades soft edges with the antialiased buffer.
+    tuft: new THREE.MeshStandardMaterial({ map: maps.tuft, alphaTest: 0.5, alphaToCoverage: true, roughness: 0.95 }),
+    // Weathered boards toned to the grey-brown of thermowood decking.
+    deck: new THREE.MeshStandardMaterial({ ...real.deck, roughness: 1 }),
+    wall: new THREE.MeshStandardMaterial({ ...real.plaster, roughness: 1 }),
+    plinth: new THREE.MeshStandardMaterial({ ...real.concrete, color: '#a39d95', roughness: 1 }),
+    roof: new THREE.MeshStandardMaterial({ ...real.roof, roughness: 1 }),
     fascia: new THREE.MeshStandardMaterial({ color: '#3a3d41', roughness: 0.6 }),
     windowFrame: new THREE.MeshPhysicalMaterial({ color: '#33373b', roughness: 0.4, clearcoat: 0.3, normalMap: maps.powder, normalScale: satin() }),
     // Coated window glass with a faint green tint reflects much more of the sky than plain glass.
@@ -321,23 +308,20 @@ export async function createViewer(canvas) {
     threshold: new THREE.MeshStandardMaterial({ color: '#9b9fa4', metalness: 0.7, roughness: 0.35 }),
     roomWall: indoor({ color: '#c7c1b8', roughness: 0.95 }),
     roomCeiling: indoor({ color: '#d6d1c9', roughness: 0.95 }),
-    roomFloor: indoor({ color: '#8a735f', map: maps.wood.map, normalMap: maps.wood.normal, roughness: 0.6 }),
+    roomFloor: indoor({ ...real.floor, roughness: 1 }),
     sideboard: furnishing({ color: '#3b3936', roughness: 0.55 }),
     pictureFrame: furnishing({ color: '#1f1f1f', roughness: 0.5 }),
     art: furnishing({ color: '#8fa1a6', map: maps.fabric.map, roughness: 0.9 }),
     lamp: furnishing({ color: '#f2efe8', emissive: '#ffd9a0', emissiveIntensity: 0, roughness: 0.6 }),
     curtain: new THREE.MeshStandardMaterial({ color: '#f3f1ec', roughness: 1, side: THREE.DoubleSide, transparent: true, opacity: 0.88, envMapIntensity: 0.3 }),
-    planter: new THREE.MeshStandardMaterial({ color: '#56575a', normalMap: maps.plaster.normal, roughness: 0.85 }),
     soil: new THREE.MeshStandardMaterial({ color: '#3b2f25', roughness: 1 }),
     blades: new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, roughness: 0.75 }),
     leaves: new THREE.MeshStandardMaterial({ map: maps.leaves, alphaTest: 0.35, side: THREE.DoubleSide, roughness: 0.8 }),
-    bark: new THREE.MeshStandardMaterial({ color: '#5e5147', normalMap: maps.plaster.normal, normalScale: new THREE.Vector2(2, 2), roughness: 0.95 }),
-    fence: new THREE.MeshStandardMaterial({ color: '#a38a77', map: maps.wood.map, normalMap: maps.wood.normal, roughness: 0.75 }),
+    bark: new THREE.MeshStandardMaterial({ ...real.bark, roughness: 1 }),
+    fence: new THREE.MeshStandardMaterial({ ...real.wood, color: '#b8aea6', roughness: 1 }),
     sofaFrame: new THREE.MeshPhysicalMaterial({ color: '#45484c', roughness: 0.45, clearcoat: 0.2, normalMap: maps.powder, normalScale: satin() }),
     cushion: new THREE.MeshStandardMaterial({ color: '#d6d0c4', map: maps.fabric.map, normalMap: maps.fabric.normal, roughness: 1 }),
     pillow: new THREE.MeshStandardMaterial({ color: '#7f8f6c', map: maps.fabric.map, normalMap: maps.fabric.normal, roughness: 1 }),
-    table: new THREE.MeshPhysicalMaterial({ color: '#e9d6bf', map: maps.wood.map, normalMap: maps.wood.normal, roughness: 0.5, clearcoat: 0.2 }),
-    rug: new THREE.MeshStandardMaterial({ map: maps.rug, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
   };
 
   // Soft contact shadows where objects meet the ground, like the shading in real photos.
@@ -368,7 +352,7 @@ export async function createViewer(canvas) {
   }
 
   // Lawn with large, gentle colour changes on top of the tiled grass texture.
-  const lawnGeometry = worldUV(new THREE.PlaneGeometry(120, 120, 48, 48), 'x');
+  const lawnGeometry = worldUV(new THREE.PlaneGeometry(400, 400, 96, 96), 'x');
   const lawnColors = [];
   const lawnPosition = lawnGeometry.attributes.position;
   for (let index = 0; index < lawnPosition.count; index += 1) {
@@ -378,6 +362,14 @@ export async function createViewer(canvas) {
     lawnColors.push(shade * 1.02, shade, shade * 0.94);
   }
   lawnGeometry.setAttribute('color', new THREE.Float32BufferAttribute(lawnColors, 3));
+  // Mixes the grass photo with a larger, turned copy of itself, so its 2 m repeat does not show across the lawn.
+  materials.lawn.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', [
+      'vec4 near = texture2D( map, vMapUv );',
+      'vec2 far = mat2( 0.8, -0.6, 0.6, 0.8 ) * vMapUv * 0.27 + vec2( 0.31, 0.17 );',
+      'diffuseColor *= mix( near, texture2D( map, far ), 0.45 );',
+    ].join('\n'));
+  };
   const lawn = new THREE.Mesh(lawnGeometry, materials.lawn);
   lawn.rotation.x = -Math.PI / 2;
   lawn.receiveShadow = true;
@@ -391,8 +383,9 @@ export async function createViewer(canvas) {
   // A warm lamp inside the house, switched on in the evening.
   const roomLight = new THREE.PointLight('#ffd6a0', 0, 10, 2);
   scene.add(roomLight);
-  const shared = [bladeGeometry(), new THREE.PlaneGeometry(0.9, 0.9)];
-  const [blades, card] = shared;
+  const shared = [bladeGeometry(), new THREE.PlaneGeometry(0.9, 0.9), tuftGeometry()];
+  for (const model of Object.values(models)) model.traverse((object) => { if (object.isMesh) shared.push(object.geometry); });
+  const [blades, card, tuft] = shared;
 
   let current = null;
   let night = false;
@@ -589,86 +582,48 @@ export async function createViewer(canvas) {
     return group;
   }
 
-  // Tall fibre-cement planter with ornamental grass.
+  // Terracotta pot with a leafy plant (Poly Haven model), 65 cm across once scaled.
   function planter(x, z, seed) {
-    const group = new THREE.Group();
-    const pot = member(0.44, 0.62, 0.44, materials.planter, { along: 'y', radius: 0.02 });
-    pot.position.set(0, DECK + 0.31, 0);
-    // Soil fills the planter to 1 cm above its rim.
-    const soil = member(0.39, 0.02, 0.39, materials.soil, { radius: 0, shadow: false });
-    soil.position.set(0, DECK + 0.62, 0);
-    const count = 90;
-    const grass = new THREE.InstancedMesh(blades, materials.blades, count);
-    const next = seeded(seed);
-    const matrix = new THREE.Matrix4();
-    const rotation = new THREE.Quaternion();
-    const euler = new THREE.Euler();
-    const scale = new THREE.Vector3();
-    const position = new THREE.Vector3();
-    const color = new THREE.Color();
-    const green = new THREE.Color('#5c7d33');
-    const straw = new THREE.Color('#b0a964');
-    for (let index = 0; index < count; index += 1) {
-      const angle = next() * Math.PI * 2;
-      const radius = Math.sqrt(next()) * 0.15;
-      position.set(Math.cos(angle) * radius, DECK + 0.6, Math.sin(angle) * radius);
-      euler.set((next() - 0.3) * 0.35, Math.PI / 2 - angle + (next() - 0.5) * 0.6, (next() - 0.5) * 0.2);
-      rotation.setFromEuler(euler);
-      const height = 0.5 + next() * 0.45;
-      scale.set(1, height, height);
-      grass.setMatrixAt(index, matrix.compose(position, rotation, scale));
-      grass.setColorAt(index, color.copy(green).lerp(straw, next() * 0.55));
-    }
-    grass.castShadow = true;
-    group.add(pot, soil, grass);
-    group.position.set(x, 0, z);
-    return group;
+    const plant = models.roslina.clone();
+    plant.scale.setScalar(1.35);
+    plant.rotation.y = seed * 1.7;
+    plant.position.set(x, DECK, z);
+    return plant;
   }
 
-  // Outdoor lounge sofa with cushions; its front faces +z before it is turned.
-  function sofa(length) {
-    const group = new THREE.Group();
-    const depth = 0.86;
-    const arm = 0.14;
-    const legs = 0.07;
-    const baseHeight = 0.24;
-    const seatLevel = DECK + legs + baseHeight;
-    // The base fits between the armrests and sits 2 cm back, so no face of it lines up with an armrest face.
-    const base = member(length - 2 * arm, baseHeight, depth - 0.02, materials.sofaFrame, { radius: 0.02 });
-    base.position.set(0, DECK + legs + baseHeight / 2, -0.01);
-    group.add(base);
-    for (const side of [-1, 1]) {
-      const armrest = member(arm, 0.56, depth, materials.sofaFrame, { along: 'z', radius: 0.03 });
-      armrest.position.set(side * (length / 2 - arm / 2), DECK + legs + 0.28, 0);
-      group.add(armrest);
-      for (const end of [-1, 1]) {
-        const leg = member(0.05, legs, 0.05, materials.sofaFrame, { along: 'y', radius: 0 });
-        leg.position.set(side * (length / 2 - 0.06), DECK + legs / 2, end * (depth / 2 - 0.06));
-        group.add(leg);
-      }
+  // Grass tufts on the lawn around the terrace, denser close to it, so the lawn has real depth where it meets
+  // the deck and the house. Phones get fewer of them.
+  function lawnTufts(w, d, wallFace) {
+    const next = seeded(71);
+    const count = sharp ? 40000 : 14000;
+    const mesh = new THREE.InstancedMesh(tuft, materials.tuft, count);
+    const matrix = new THREE.Matrix4();
+    const rotation = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    const scale = new THREE.Vector3();
+    const position = new THREE.Vector3();
+    const tint = new THREE.Color();
+    const deck = { x: w / 2 + 0.92, z0: wallFace, z1: d / 2 + 1.22 };
+    let placed = 0;
+    while (placed < count) {
+      const x = (next() * 2 - 1) * 18;
+      const z = wallFace - 8 + next() * 30;
+      if (z < wallFace + 0.05 && Math.abs(x) < HOUSE.half + 0.05) continue;
+      if (Math.abs(x) < deck.x && z > deck.z0 - 0.05 && z < deck.z1) continue;
+      const distance = Math.hypot(Math.max(0, Math.abs(x) - deck.x), Math.max(0, z - deck.z1));
+      // Full density next to the deck, thinning out to none about 13 m away, so the tufts have no visible edge.
+      const fade = Math.min(1, Math.max(0, (distance - 3) / 10));
+      if (next() > 1 - fade * fade * (3 - 2 * fade)) continue;
+      position.set(x, 0, z);
+      rotation.setFromAxisAngle(up, next() * Math.PI);
+      const size = 0.7 + next() * 0.7;
+      scale.set(size, 0.35 + next() * 0.45, size);
+      mesh.setMatrixAt(placed, matrix.compose(position, rotation, scale));
+      mesh.setColorAt(placed, tint.setRGB(0.82 + next() * 0.18, 0.84 + next() * 0.18, 0.8 + next() * 0.16));
+      placed += 1;
     }
-    const inner = length - 2 * arm;
-    const backrest = member(inner, 0.36, 0.12, materials.sofaFrame, { radius: 0.02 });
-    backrest.position.set(0, seatLevel + 0.18, -depth / 2 + 0.06);
-    group.add(backrest);
-    const count = inner > 1.5 ? 3 : 2;
-    const cushionWidth = inner / count - 0.012;
-    for (let index = 0; index < count; index += 1) {
-      const x = -inner / 2 + (index + 0.5) * (inner / count);
-      const seat = member(cushionWidth, 0.13, depth - 0.16, materials.cushion, { radius: 0.05 });
-      seat.position.set(x, seatLevel + 0.065, 0.06);
-      const back = member(cushionWidth, 0.44, 0.16, materials.cushion, { radius: 0.06 });
-      back.position.set(x, seatLevel + 0.33, -depth / 2 + 0.2);
-      back.rotation.x = -0.16;
-      group.add(seat, back);
-    }
-    for (const side of [-1, 1]) {
-      const pillow = member(0.4, 0.38, 0.13, materials.pillow, { radius: 0.06 });
-      pillow.position.set(side * (inner / 2 - 0.24), seatLevel + 0.32, -depth / 2 + 0.33);
-      pillow.rotation.set(-0.25, side * 0.25, side * 0.08);
-      group.add(pillow);
-    }
-    return group;
+    mesh.receiveShadow = true;
+    return mesh;
   }
 
   // House with a gable roof and a furnished room, terrace boards, garden, planters and a lounge set for scale.
@@ -740,27 +695,12 @@ export async function createViewer(canvas) {
       world.add(shrub(x, wallFace + 0.8, radius, seed), contact(radius * 3, radius * 3, x, wallFace + 0.8, 0.45, 0));
     }
 
-    const sofaLength = Math.min(2.3, d - 0.7);
-    const sofaX = -w / 2 + 0.58;
-    const lounge = sofa(sofaLength);
-    lounge.rotation.y = Math.PI / 2;
-    lounge.position.set(sofaX, 0, 0.05);
-    const tableX = sofaX + 1.05;
-    const tableTop = member(0.55, 0.035, 0.95, materials.table, { along: 'z', radius: 0.008 });
-    tableTop.position.set(tableX, DECK + 0.4, 0.05);
-    world.add(lounge, tableTop);
-    for (const dx of [-0.22, 0.22]) {
-      for (const dz of [-0.4, 0.4]) {
-        const leg = member(0.035, 0.38, 0.035, materials.sofaFrame, { along: 'y', radius: 0 });
-        leg.position.set(tableX + dx, DECK + 0.19, 0.05 + dz);
-        world.add(leg);
-      }
-    }
-    const rug = new THREE.Mesh(new THREE.PlaneGeometry(1.7, Math.min(2.3, d - 0.3)), materials.rug);
-    rug.rotation.x = -Math.PI / 2;
-    rug.position.set(sofaX + 0.75, DECK + 0.002, 0.05);
-    rug.receiveShadow = true;
-    world.add(rug, contact(1.3, sofaLength + 0.45, sofaX, 0.05, 0.6), contact(0.95, 1.35, tableX, 0.05, 0.35));
+    // A folding garden table with two chairs under the pergola (Poly Haven model).
+    const furniture = models.meble.clone();
+    const furnitureX = -w / 4;
+    furniture.position.set(furnitureX, DECK, 0.15);
+    furniture.rotation.y = 0.35;
+    world.add(furniture, contact(1.7, 1.7, furnitureX, 0.15, 0.3), lawnTufts(w, d, wallFace));
 
     // The sun's shadow map covers the terrace and the garden around it.
     const extent = Math.max(w, d) / 2 + 8;
@@ -873,14 +813,17 @@ export async function createViewer(canvas) {
     const color = COLORS.find((option) => option.id === colorId) ?? COLORS[0];
     const frame = materials.frame;
     if (colorId === 'drewno') {
-      frame.map = maps.wood.map;
-      frame.normalMap = maps.wood.normal;
-      frame.normalScale.set(0.6, 0.6);
+      // Wood-effect powder coating: a printed oak grain under a satin finish.
+      frame.map = real.wood.map;
+      frame.normalMap = real.wood.normalMap;
+      frame.roughnessMap = real.wood.roughnessMap;
+      frame.normalScale.set(0.5, 0.5);
       frame.color.set('#ffffff');
-      frame.roughness = 0.55;
+      frame.roughness = 0.75;
       frame.clearcoat = 0.15;
     } else {
       frame.map = null;
+      frame.roughnessMap = null;
       frame.normalMap = maps.powder;
       frame.normalScale.set(0.3, 0.3);
       frame.color.set(color.hex);
@@ -892,9 +835,22 @@ export async function createViewer(canvas) {
   }
 
   function applyLighting() {
-    setSky(night ? SKY.night : SKY.day);
-    scene.environment = night ? environments.night : environments.day;
-    stars.visible = night;
+    const mode = night ? SKIES.night : SKIES.day;
+    // Until the evening sky has arrived, the evening keeps the day sky, dimmed by the evening settings.
+    const sky = (night && skies.night) || skies.day;
+    scene.environment = sky.environment;
+    scene.background = sky.background;
+    scene.environmentIntensity = mode.environment;
+    scene.backgroundIntensity = mode.background;
+    // Turns the panorama so its sun lies where the directional light comes from.
+    const turn = (mode.sun.u - 0.5) * Math.PI * 2 - SUN_AZIMUTH;
+    scene.environmentRotation.y = turn;
+    scene.backgroundRotation.y = turn;
+    const elevation = THREE.MathUtils.degToRad(mode.sun.elevation);
+    sun.position.set(Math.cos(SUN_AZIMUTH) * Math.cos(elevation), Math.sin(elevation), Math.sin(SUN_AZIMUTH) * Math.cos(elevation)).multiplyScalar(25);
+    sun.color.set(mode.light);
+    sun.intensity = mode.intensity;
+    scene.fog.color.set(mode.fog);
     roomLight.intensity = night ? 18 : 0;
     materials.lamp.emissiveIntensity = night ? 2.5 : 0;
     const ledOn = night && current?.led;
@@ -1045,6 +1001,11 @@ export async function createViewer(canvas) {
     paint();
   }
   requestAnimationFrame(frame);
+  const evening = loadSky('night').then(() => {
+    pmrem.dispose();
+    if (night) applyLighting();
+  });
+  evening.catch(() => {});
 
   return {
     update,
